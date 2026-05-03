@@ -1,0 +1,1563 @@
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class Config:
+    # LLM配置
+    LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "Qwen/Qwen2.5-7B-Instruct")
+    EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "AI-ModelScope/m3e-large")
+    
+    # 数据库配置
+    CHROMA_PERSIST_DIR = "./data/chroma_db"
+    GRAPH_DB_PATH = "./data/knowledge_graph.json"
+    
+    # 路径配置
+    PAPER_DIR = "./data/papers"
+    EXTRACTED_DATA_DIR = "./data/extracted_data"
+    
+    # 文档处理配置
+    CHUNK_SIZE = 1000
+    CHUNK_OVERLAP = 200
+    
+    # API配置（如果使用云端LLM）
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+    MOONSHOT_API_KEY = os.getenv("MOONSHOT_API_KEY", "")
+1. 依赖包列表 (requirements.txt)
+Txt
+transformers==4.47.1
+torch>=2.0.0
+lxml==5.3.0
+numpy==2.0.1
+pandas==2.2.3
+langchain==0.3.10
+langchain-text-splitters==0.3.2
+langchain-community==0.3.10
+langchain-chroma==0.1.4
+sentence-transformers==3.0.1
+gradio==5.11.0
+PyMuPDF==1.25.2
+pdfplumber==0.11.4
+networkx==3.4.2
+chromadb==0.5.23
+matplotlib==3.9.2
+python-dotenv==1.0.1
+2. 配置文件 (config.py)
+Python
+import os
+from dotenv import load_dotenv
+load_dotenv()
+class Config:
+    # LLM配置
+    LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "Qwen/Qwen2.5-7B-Instruct")
+    EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL_NAME", "AI-ModelScope/m3e-large")
+    
+    # 数据库配置
+    CHROMA_PERSIST_DIR = "./data/chroma_db"
+    GRAPH_DB_PATH = "./data/knowledge_graph.json"
+    
+    # 路径配置
+    PAPER_DIR = "./data/papers"
+    EXTRACTED_DATA_DIR = "./data/extracted_data"
+    
+    # 文档处理配置
+    CHUNK_SIZE = 1000
+    CHUNK_OVERLAP = 200
+    
+    # API配置（如果使用云端LLM）
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+    MOONSHOT_API_KEY = os.getenv("MOONSHOT_API_KEY", "")
+3. LLM客户端 (tools/llm_client.py)
+Python
+from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
+from langchain.llms import HuggingFacePipeline
+from langchain_community.llms import Moonshot
+import torch
+from config import Config
+class LLMClient:
+    def __init__(self):
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.tokenizer = None
+        self.model = None
+        self.pipe = None
+        
+    def load_local_model(self):
+        """加载本地大模型"""
+        print(f"正在加载模型: {Config.LLM_MODEL_NAME}")
+        
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            Config.LLM_MODEL_NAME, 
+            trust_remote_code=True
+        )
+        
+        self.model = AutoModelForCausalLM.from_pretrained(
+            Config.LLM_MODEL_NAME,
+            device_map="auto",
+            torch_dtype=torch.float16,
+            trust_remote_code=True
+        )
+        
+        self.pipe = pipeline(
+            "text-generation",
+            model=self.model,
+            tokenizer=self.tokenizer,
+            max_new_tokens=2048,
+            temperature=0.7,
+            top_p=0.9,
+            repetition_penalty=1.1
+        )
+        
+        return HuggingFacePipeline(pipeline=self.pipe)
+    
+    def get_llm(self, use_local=True):
+        """获取LLM实例"""
+        if use_local:
+            return self.load_local_model()
+        else:
+            # 使用云端API，如Moonshot
+            if Config.MOONSHOT_API_KEY:
+                return Moonshot(
+                    moonshot_api_key=Config.MOONSHOT_API_KEY,
+                    model="moonshot-v1-8k"
+                )
+            else:
+                return self.load_local_model()
+# 全局LLM客户端实例
+llm_client = LLMClient()
+4. PDF处理工具 (tools/pdf_tools.py)
+Python
+import fitz  # PyMuPDF
+import pdfplumber
+import re
+from typing import Dict, List, Tuple
+class PDFTools:
+    """PDF处理工具"""
+    
+    def __init__(self):
+        self.section_keywords = [
+            'Abstract', 'Introduction', 'Related Work', 
+            'Method', 'Methodology', 'Experiments', 'Results',
+            'Discussion', 'Conclusion', 'References', 'Acknowledgement'
+        ]
+    
+    def extract_text_from_pdf(self, pdf_path: str) -> str:
+        """从PDF提取文本"""
+        doc = fitz.open(pdf_path)
+        text = ""
+        for page in doc:
+            text += page.get_text()
+        doc.close()
+        return text
+    
+    def extract_metadata(self, text: str) -> Dict:
+        """提取论文元数据"""
+        metadata = {
+            "title": "",
+            "authors": [],
+            "abstract": "",
+            "keywords": []
+        }
+        
+        # 提取标题（通常在第一行）
+        lines = text.strip().split('\n')
+        for line in lines[:10]:
+            line = line.strip()
+            if len(line) > 10 and not line.startswith('http'):
+                metadata["title"] = line
+                break
+        
+        # 提取摘要
+        abstract_match = re.search(
+            r'Abstract[-–—]?\s*([\s\S]*?)(?=\n\s*(?:Introduction|I\.|1\.|Keywords))',
+            text, 
+            re.IGNORECASE
+        )
+        if abstract_match:
+            metadata["abstract"] = abstract_match.group(1).strip()
+        
+        # 提取关键词
+        keywords_match = re.search(
+            r'Keywords[-–—]?\s*([\s\S]*?)(?=\n\s*(?:Introduction|I\.|1\.))',
+            text,
+            re.IGNORECASE
+        )
+        if keywords_match:
+            keywords_text = keywords_match.group(1)
+            metadata["keywords"] = [k.strip() for k in re.split(r'[,;]', keywords_text) if k.strip()]
+        
+        return metadata
+    
+    def extract_sections(self, text: str) -> Dict[str, str]:
+        """按章节分割论文"""
+        sections = {}
+        current_section = "Header"
+        current_content = []
+        
+        lines = text.split('\n')
+        i = 0
+        
+        while i < len(lines):
+            line = lines[i].strip()
+            
+            # 检测章节标题
+            is_section_header = False
+            for keyword in self.section_keywords:
+                if (line.lower().startswith(keyword.lower()) and 
+                    len(line) < 50 and
+                    (i == 0 or lines[i-1].strip() == '')):
+                    # 保存上一章节
+                    if current_content:
+                        sections[current_section] = '\n'.join(current_content)
+                    
+                    current_section = keyword
+                    current_content = []
+                    is_section_header = True
+                    break
+            
+            if not is_section_header:
+                current_content.append(line)
+            
+            i += 1
+        
+        # 保存最后一章节
+        if current_content:
+            sections[current_section] = '\n'.join(current_content)
+        
+        return sections
+    
+    def extract_references(self, text: str) -> List[str]:
+        """提取参考文献"""
+        references = []
+        
+        # 查找参考文献部分
+        ref_match = re.search(
+            r'References?\s*([\s\S]*?)(?=\n\s*(?:Appendix|Acknowledgements?)|$)',
+            text,
+            re.IGNORECASE
+        )
+        
+        if ref_match:
+            ref_text = ref_match.group(1)
+            # 按照编号分割参考文献
+            ref_list = re.split(r'\n\s*\[\d+\]|\n\s*\d+\.', ref_text)
+            references = [ref.strip() for ref in ref_list if len(ref.strip()) > 20]
+        
+        return references
+    
+    def parse_pdf(self, pdf_path: str) -> Dict:
+        """解析PDF论文，返回结构化数据"""
+        text = self.extract_text_from_pdf(pdf_path)
+        
+        return {
+            "file_path": pdf_path,
+            "metadata": self.extract_metadata(text),
+            "sections": self.extract_sections(text),
+            "references": self.extract_references(text),
+            "raw_text": text
+        }
+5. 向量数据库 (tools/vector_store.py)
+Python
+import chromadb
+from chromadb.config import Settings
+from sentence_transformers import SentenceTransformer
+from typing import List, Dict, Optional
+import numpy as np
+from config import Config
+class VectorStore:
+    """向量数据库管理"""
+    
+    def __init__(self):
+        self.client = chromadb.PersistentClient(path=Config.CHROMA_PERSIST_DIR)
+        self.embedding_model = None
+        self.collections = {}
+        
+    def load_embedding_model(self):
+        """加载嵌入模型"""
+        if self.embedding_model is None:
+            print(f"正在加载嵌入模型: {Config.EMBEDDING_MODEL_NAME}")
+            self.embedding_model = SentenceTransformer(
+                Config.EMBEDDING_MODEL_NAME,
+                trust_remote_code=True
+            )
+        return self.embedding_model
+    
+    def get_embedding(self, text: str) -> List[float]:
+        """获取文本嵌入向量"""
+        model = self.load_embedding_model()
+        embedding = model.encode(text, normalize_embeddings=True)
+        return embedding.tolist()
+    
+    def create_collection(self, collection_name: str):
+        """创建或获取集合"""
+        if collection_name not in self.collections:
+            self.collections[collection_name] = self.client.get_or_create_collection(
+                name=collection_name,
+                metadata={"hnsw:space": "cosine"}
+            )
+        return self.collections[collection_name]
+    
+    def add_documents(self, collection_name: str, documents: List[Dict]):
+        """添加文档到向量数据库"""
+        collection = self.create_collection(collection_name)
+        
+        ids = []
+        embeddings = []
+        metadatas = []
+        texts = []
+        
+        for i, doc in enumerate(documents):
+            doc_id = f"{collection_name}_{i}"
+            ids.append(doc_id)
+            
+            # 获取文本嵌入
+            text = doc["content"]
+            embedding = self.get_embedding(text)
+            embeddings.append(embedding)
+            
+            # 准备元数据
+            metadata = {
+                "source": doc.get("source", ""),
+                "paper_title": doc.get("paper_title", ""),
+                "section": doc.get("section", ""),
+                "page": doc.get("page", 0)
+            }
+            metadatas.append(metadata)
+            texts.append(text)
+        
+        # 批量添加
+        collection.add(
+            ids=ids,
+            embeddings=embeddings,
+            documents=texts,
+            metadatas=metadatas
+        )
+        
+        print(f"已添加 {len(documents)} 个文档到集合 {collection_name}")
+    
+    def search(self, collection_name: str, query: str, top_k: int = 5) -> List[Dict]:
+        """语义检索"""
+        collection = self.create_collection(collection_name)
+        
+        query_embedding = self.get_embedding(query)
+        
+        results = collection.query(
+            query_embeddings=[query_embedding],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"]
+        )
+        
+        search_results = []
+        for i in range(len(results["ids"][0])):
+            search_results.append({
+                "id": results["ids"][0][i],
+                "content": results["documents"][0][i],
+                "metadata": results["metadatas"][0][i],
+                "score": 1 - results["distances"][0][i]  # 转换为相似度分数
+            })
+        
+        return search_results
+    
+    def chunk_text(self, text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+        """将文本分割成块"""
+        chunks = []
+        start = 0
+        
+        while start < len(text):
+            end = start + chunk_size
+            
+            # 在合适的位置分割（句号或换行）
+            if end < len(text):
+                # 寻找合适的分割点
+                split_pos = max(
+                    text.rfind('. ', start, end),
+                    text.rfind('\n', start, end),
+                    start + chunk_size // 2
+                )
+                if split_pos > start:
+                    end = split_pos + 1
+            
+            chunk = text[start:end].strip()
+            if chunk:
+                chunks.append(chunk)
+            
+            start = end - overlap
+            if start >= len(text):
+                break
+        
+        return chunks
+6. 图数据库 (tools/graph_store.py)
+Python
+import json
+import networkx as nx
+from typing import Dict, List, Tuple, Optional
+from config import Config
+class GraphStore:
+    """知识图谱存储"""
+    
+    def __init__(self):
+        self.graph = nx.DiGraph()
+        self.load_graph()
+    
+    def load_graph(self):
+        """从文件加载知识图谱"""
+        try:
+            with open(Config.GRAPH_DB_PATH, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                self.graph = nx.node_link_graph(data)
+        except FileNotFoundError:
+            print("知识图谱文件不存在，创建新的知识图谱")
+    
+    def save_graph(self):
+        """保存知识图谱到文件"""
+        data = nx.node_link_data(self.graph)
+        with open(Config.GRAPH_DB_PATH, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    
+    def add_concept(self, concept: str, concept_type: str, properties: Dict = None):
+        """添加概念节点"""
+        if not self.graph.has_node(concept):
+            self.graph.add_node(
+                concept,
+                type=concept_type,
+                count=1,
+                **(properties or {})
+            )
+        else:
+            # 更新现有节点
+            self.graph.nodes[concept]['count'] = self.graph.nodes[concept].get('count', 0) + 1
+    
+    def add_relation(self, source: str, target: str, relation: str, properties: Dict = None):
+        """添加关系边"""
+        if not self.graph.has_edge(source, target):
+            self.graph.add_edge(
+                source,
+                target,
+                relation=relation,
+                count=1,
+                **(properties or {})
+            )
+        else:
+            # 更新现有边
+            self.graph[source][target]['count'] = self.graph[source][target].get('count', 0) + 1
+    
+    def get_concept_info(self, concept: str) -> Optional[Dict]:
+        """获取概念信息"""
+        if self.graph.has_node(concept):
+            return {
+                "concept": concept,
+                "attributes": dict(self.graph.nodes[concept]),
+                "in_degree": self.graph.in_degree(concept),
+                "out_degree": self.graph.out_degree(concept),
+                "predecessors": list(self.graph.predecessors(concept)),
+                "successors": list(self.graph.successors(concept))
+            }
+        return None
+    
+    def get_evolution_path(self, concept: str, max_depth: int = 5) -> List[Tuple[str, str, Dict]]:
+        """获取概念演进路径"""
+        evolution_path = []
+        
+        def traverse(node, depth, visited):
+            if depth >= max_depth or node in visited:
+                return
+            
+            visited.add(node)
+            
+            for predecessor in self.graph.predecessors(node):
+                edge_data = self.graph[predecessor][node]
+                if edge_data.get('relation') in ['improves', 'based_on', 'extends']:
+                    evolution_path.append((predecessor, node, edge_data))
+                    traverse(predecessor, depth + 1, visited)
+        
+        traverse(concept, 0, set())
+        return evolution_path
+    
+    def search_concepts(self, query: str, concept_type: str = None) -> List[Dict]:
+        """搜索概念"""
+        results = []
+        
+        for node in self.graph.nodes(data=True):
+            node_name, node_attrs = node
+            if query.lower() in node_name.lower():
+                if concept_type is None or node_attrs.get('type') == concept_type:
+                    results.append({
+                        "concept": node_name,
+                        "type": node_attrs.get('type', 'unknown'),
+                        "attributes": node_attrs
+                    })
+        
+        return results
+    
+    def build_from_papers(self, papers_data: List[Dict]):
+        """从论文数据构建知识图谱"""
+        for paper in papers_data:
+            # 添加论文节点
+            paper_title = paper.get('title', 'Unknown Paper')
+            self.add_concept(paper_title, 'paper', {
+                'year': paper.get('year', 'Unknown'),
+                'authors': paper.get('authors', [])
+            })
+            
+            # 添加概念节点和关系
+            concepts = paper.get('concepts', [])
+            for concept in concepts:
+                self.add_concept(concept['name'], concept.get('type', 'concept'))
+                self.add_relation(
+                    paper_title,
+                    concept['name'],
+                    'discusses',
+                    {'importance': concept.get('importance', 'medium')}
+                )
+            
+            # 添加方法节点和关系
+            methods = paper.get('methods', [])
+            for method in methods:
+                self.add_concept(method['name'], 'method')
+                self.add_relation(
+                    paper_title,
+                    method['name'],
+                    'proposes',
+                    {'novelty': method.get('novelty', 'medium')}
+                )
+        
+        self.save_graph()
+7. 调度Agent (agents/orchestrator_agent.py)
+Python
+from typing import Dict, List, Any
+from enum import Enum
+class TaskType(Enum):
+    SINGLE_PAPER = "single_paper"
+    MULTI_PAPER = "multi_paper"
+    CROSS_PAPER_COMPARISON = "cross_paper_comparison"
+    CONCEPT_EXPLANATION = "concept_explanation"
+    LITERATURE_REVIEW = "literature_review"
+class OrchestratorAgent:
+    """调度Agent - 协调其他Agent工作"""
+    
+    def __init__(self, agents: Dict[str, Any]):
+        self.agents = agents
+    
+    def analyze_intent(self, user_query: str, paper_paths: List[str] = None) -> TaskType:
+        """分析用户意图"""
+        query_lower = user_query.lower()
+        
+        # 检测是否为跨论文对比
+        comparison_keywords = ['对比', '区别', '不同', '比较', 'compare', 'difference']
+        if any(keyword in query_lower for keyword in comparison_keywords):
+            if paper_paths and len(paper_paths) > 1:
+                return TaskType.CROSS_PAPER_COMPARISON
+        
+        # 检测是否为文献综述生成
+        review_keywords = ['综述', '总结', 'literature review', 'survey', 'overview']
+        if any(keyword in query_lower for keyword in review_keywords):
+            return TaskType.LITERATURE_REVIEW
+        
+        # 检测是否为概念解释
+        concept_keywords = ['什么是', '解释', 'explain', 'what is', '概念']
+        if any(keyword in query_lower for keyword in concept_keywords):
+            return TaskType.CONCEPT_EXPLANATION
+        
+        # 检测论文数量
+        if paper_paths and len(paper_paths) > 1:
+            return TaskType.MULTI_PAPER
+        else:
+            return TaskType.SINGLE_PAPER
+    
+    def process_query(self, user_query: str, paper_paths: List[str] = None) -> Dict:
+        """处理用户查询"""
+        # 1. 分析意图
+        task_type = self.analyze_intent(user_query, paper_paths)
+        
+        # 2. 根据任务类型调用不同Agent
+        if task_type == TaskType.SINGLE_PAPER:
+            return self._handle_single_paper(user_query, paper_paths[0] if paper_paths else None)
+        
+        elif task_type == TaskType.MULTI_PAPER:
+            return self._handle_multi_paper(user_query, paper_paths)
+        
+        elif task_type == TaskType.CROSS_PAPER_COMPARISON:
+            return self._handle_comparison(user_query, paper_paths)
+        
+        elif task_type == TaskType.CONCEPT_EXPLANATION:
+            return self._handle_concept_explanation(user_query)
+        
+        elif task_type == TaskType.LITERATURE_REVIEW:
+            return self._handle_review_generation(user_query, paper_paths)
+        
+        else:
+            return {"error": "无法识别的任务类型"}
+    
+    def _handle_single_paper(self, query: str, paper_path: str) -> Dict:
+        """处理单篇论文查询"""
+        if not paper_path:
+            return {"error": "未提供论文文件"}
+        
+        # 1. 解析论文
+        paper_data = self.agents['parser'].parse_paper(paper_path)
+        
+        # 2. 提取信息
+        extracted_info = self.agents['extractor'].extract_information(paper_data)
+        
+        # 3. 添加到知识图谱
+        self.agents['knowledge_graph'].add_paper(extracted_info)
+        
+        # 4. 问答交互
+        response = self.agents['qa'].answer_question(
+            question=query,
+            paper_context=extracted_info
+        )
+        
+        return {
+            "task_type": "single_paper",
+            "paper_title": paper_data["metadata"]["title"],
+            "response": response,
+            "extracted_info": extracted_info
+        }
+    
+    def _handle_multi_paper(self, query: str, paper_paths: List[str]) -> Dict:
+        """处理多篇论文查询"""
+        papers_info = []
+        
+        for path in paper_paths:
+            paper_data = self.agents['parser'].parse_paper(path)
+            extracted_info = self.agents['extractor'].extract_information(paper_data)
+            papers_info.append(extracted_info)
+            self.agents['knowledge_graph'].add_paper(extracted_info)
+        
+        response = self.agents['qa'].answer_question(
+            question=query,
+            papers_context=papers_info
+        )
+        
+        return {
+            "task_type": "multi_paper",
+            "paper_count": len(paper_paths),
+            "response": response,
+            "papers_info": papers_info
+        }
+    
+    def _handle_comparison(self, query: str, paper_paths: List[str]) -> Dict:
+        """处理跨论文对比"""
+        papers_info = []
+        
+        for path in paper_paths:
+            paper_data = self.agents['parser'].parse_paper(path)
+            extracted_info = self.agents['extractor'].extract_information(paper_data)
+            papers_info.append(extracted_info)
+        
+        comparison_result = self.agents['qa'].compare_papers(
+            papers_info=papers_info,
+            aspect=query
+        )
+        
+        return {
+            "task_type": "comparison",
+            "comparison_result": comparison_result
+        }
+    
+    def _handle_concept_explanation(self, query: str) -> Dict:
+        """处理概念解释查询"""
+        # 从知识图谱中检索相关概念
+        concept_info = self.agents['knowledge_graph'].search_concept(query)
+        
+        # 使用LLM生成解释
+        explanation = self.agents['qa'].explain_concept(
+            concept=query,
+            context=concept_info
+        )
+        
+        return {
+            "task_type": "concept_explanation",
+            "concept": query,
+            "explanation": explanation,
+            "related_concepts": concept_info.get("related", [])
+        }
+    
+    def _handle_review_generation(self, query: str, paper_paths: List[str]) -> Dict:
+        """处理综述生成"""
+        papers_info = []
+        
+        for path in paper_paths:
+            paper_data = self.agents['parser'].parse_paper(path)
+            extracted_info = self.agents['extractor'].extract_information(paper_data)
+            papers_info.append(extracted_info)
+        
+        # 生成综述
+        review = self.agents['review_generator'].generate_review(
+            papers_info=papers_info,
+            topic=query
+        )
+        
+        return {
+            "task_type": "review_generation",
+            "review": review,
+            "paper_count": len(paper_paths)
+        }
+8. 论文解析Agent (agents/paper_parser_agent.py)
+Python
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tools.pdf_tools import PDFTools
+from typing import Dict
+class PaperParserAgent:
+    """论文解析Agent"""
+    
+    def __init__(self):
+        self.pdf_tools = PDFTools()
+    
+    def parse_paper(self, pdf_path: str) -> Dict:
+        """解析PDF论文"""
+        print(f"正在解析论文: {pdf_path}")
+        
+        try:
+            paper_data = self.pdf_tools.parse_pdf(pdf_path)
+            
+            # 清理和标准化数据
+            paper_data = self._normalize_paper_data(paper_data)
+            
+            print(f"论文解析完成: {paper_data['metadata']['title'][:50]}...")
+            return paper_data
+            
+        except Exception as e:
+            print(f"论文解析失败: {e}")
+            return {
+                "error": str(e),
+                "file_path": pdf_path,
+                "metadata": {"title": "解析失败", "abstract": ""},
+                "sections": {},
+                "references": []
+            }
+    
+    def _normalize_paper_data(self, paper_data: Dict) -> Dict:
+        """标准化论文数据"""
+        # 清理元数据
+        metadata = paper_data.get('metadata', {})
+        metadata['title'] = metadata.get('title', '').strip()
+        metadata['abstract'] = metadata.get('abstract', '').strip()
+        
+        # 清理章节
+        sections = paper_data.get('sections', {})
+        cleaned_sections = {}
+        for key, value in sections.items():
+            if value and len(value.strip()) > 10:  # 过滤空章节
+                cleaned_sections[key] = value.strip()
+        
+        paper_data['sections'] = cleaned_sections
+        paper_data['metadata'] = metadata
+        
+        return paper_data
+9. 信息提取Agent (agents/information_extractor_agent.py)
+Python
+from typing import Dict, List
+from tools.llm_client import llm_client
+class InformationExtractorAgent:
+    """信息提取Agent"""
+    
+    def __init__(self):
+        self.llm = llm_client.get_llm(use_local=True)
+        
+        # 提取提示词模板
+        self.extraction_prompt = """
+        请从以下论文内容中提取关键信息，以JSON格式返回。
+        论文标题: {title}
+        摘要: {abstract}
+        方法部分: {method_section}
+        实验部分: {experiment_section}
+        结论部分: {conclusion_section}
+        请提取以下信息:
+        1. core_innovations: 核心创新点（列表）
+        2. methods: 使用的方法（列表）
+        3. datasets: 使用的数据集（列表）
+        4. results: 主要实验结果
+        5. limitations: 论文的局限性（列表）
+        6. future_work: 未来工作方向（列表）
+        返回格式:
+        {{
+            "core_innovations": [],
+            "methods": [],
+            "datasets": [],
+            "results": "",
+            "limitations": [],
+            "future_work": []
+        }}
+        """
+    
+    def extract_information(self, paper_data: Dict) -> Dict:
+        """从论文数据中提取关键信息"""
+        print("正在提取论文关键信息...")
+        
+        metadata = paper_data.get('metadata', {})
+        sections = paper_data.get('sections', {})
+        
+        # 准备提示词
+        prompt = self.extraction_prompt.format(
+            title=metadata.get('title', ''),
+            abstract=metadata.get('abstract', '')[:500],  # 限制长度
+            method_section=sections.get('Method', sections.get('Methodology', ''))[:1000],
+            experiment_section=sections.get('Experiments', sections.get('Results', ''))[:1000],
+            conclusion_section=sections.get('Conclusion', sections.get('Discussion', ''))[:500]
+        )
+        
+        try:
+            # 调用LLM提取信息
+            response = self.llm(prompt)
+            
+            # 解析JSON响应
+            import json
+            import re
+            
+            # 提取JSON部分
+            json_match = re.search(r'\{.*\}', response, re.DOTALL)
+            if json_match:
+                extracted_info = json.loads(json_match.group())
+            else:
+                extracted_info = self._default_extraction()
+            
+            # 添加元数据
+            extracted_info['title'] = metadata.get('title', '')
+            extracted_info['abstract'] = metadata.get('abstract', '')
+            extracted_info['keywords'] = metadata.get('keywords', [])
+            extracted_info['references_count'] = len(paper_data.get('references', []))
+            
+            print("信息提取完成")
+            return extracted_info
+            
+        except Exception as e:
+            print(f"信息提取失败: {e}")
+            return self._default_extraction()
+    
+    def _default_extraction(self) -> Dict:
+        """默认提取结果"""
+        return {
+            "core_innovations": [],
+            "methods": [],
+            "datasets": [],
+            "results": "",
+            "limitations": [],
+            "future_work": [],
+            "title": "",
+            "abstract": "",
+            "keywords": []
+        }
+    
+    def extract_for_comparison(self, paper_data: Dict) -> Dict:
+        """提取用于对比分析的信息"""
+        basic_info = self.extract_information(paper_data)
+        
+        # 额外提取对比相关的信息
+        sections = paper_data.get('sections', {})
+        
+        # 提取与基线方法的对比
+        comparison_prompt = """
+        请从以下论文内容中提取与基线方法的对比信息：
+        
+        {experiment_section}
+        
+        请列出：
+        1. baseline_methods: 使用的基线方法
+        2. comparison_metrics: 对比使用的指标
+        3. performance_gap: 性能差距
+        4. advantages: 本方法的优势
+        5. disadvantages: 本方法的不足
+        """
+        
+        try:
+            response = self.llm(comparison_prompt.format(
+                experiment_section=sections.get('Experiments', '')[:1500]
+            ))
+            
+            import json
+            import re
+            json_match = re.search(r'\{.*\}', response, re.DOTALL)
+            if json_match:
+                comparison_info = json.loads(json_match.group())
+                basic_info.update(comparison_info)
+        except:
+            pass
+        
+        return basic_info
+10. 知识图谱Agent (agents/knowledge_graph_agent.py)
+Python
+from typing import Dict, List
+from tools.graph_store import GraphStore
+from tools.llm_client import llm_client
+class KnowledgeGraphAgent:
+    """知识图谱构建Agent"""
+    
+    def __init__(self):
+        self.graph_store = GraphStore()
+        self.llm = llm_client.get_llm(use_local=True)
+        
+        # 概念提取提示词
+        self.concept_extraction_prompt = """
+        请从以下论文内容中提取技术概念和它们之间的关系。
+        论文标题: {title}
+        论文内容: {content}
+        请提取:
+        1. concepts: 技术概念列表，每个概念包含name和type
+        2. relations: 概念间的关系，包含source, target, relation
+        关系类型包括:
+        - improves: 改进自
+        - based_on: 基于
+        - extends: 扩展
+        - applies_to: 应用于
+        - solves: 解决了
+        返回JSON格式:
+        {{
+            "concepts": [
+                {{"name": "概念名", "type": "method|model|dataset"}}
+            ],
+            "relations": [
+                {{"source": "概念A", "target": "概念B", "relation": "关系类型"}}
+            ]
+        }}
+        """
+    
+    def add_paper(self, paper_info: Dict):
+        """添加论文到知识图谱"""
+        print(f"正在添加论文到知识图谱: {paper_info.get('title', 'Unknown')}")
+        
+        title = paper_info.get('title', 'Unknown Paper')
+        concepts = paper_info.get('core_innovations', [])
+        methods = paper_info.get('methods', [])
+        datasets = paper_info.get('datasets', [])
+        
+        # 添加论文节点
+        self.graph_store.add_concept(title, 'paper', {
+            'year': paper_info.get('year', 'Unknown'),
+            'abstract': paper_info.get('abstract', '')[:200]
+        })
+        
+        # 添加概念节点
+        for concept in concepts:
+            if isinstance(concept, str) and concept:
+                self.graph_store.add_concept(concept, 'innovation')
+                self.graph_store.add_relation(title, concept, 'proposes')
+        
+        # 添加方法节点
+        for method in methods:
+            if isinstance(method, str) and method:
+                self.graph_store.add_concept(method, 'method')
+                self.graph_store.add_relation(title, method, 'uses')
+        
+        # 添加数据集节点
+        for dataset in datasets:
+            if isinstance(dataset, str) and dataset:
+                self.graph_store.add_concept(dataset, 'dataset')
+                self.graph_store.add_relation(title, dataset, 'evaluated_on')
+        
+        self.graph_store.save_graph()
+        print("论文添加到知识图谱完成")
+    
+    def extract_concepts_from_text(self, text: str, title: str) -> Dict:
+        """从文本中提取概念"""
+        # 限制文本长度
+        text = text[:2000] if len(text) > 2000 else text
+        
+        prompt = self.concept_extraction_prompt.format(
+            title=title,
+            content=text
+        )
+        
+        try:
+            response = self.llm(prompt)
+            
+            import json
+            import re
+            json_match = re.search(r'\{.*\}', response, re.DOTALL)
+            if json_match:
+                return json.loads(json_match.group())
+        except:
+            pass
+        
+        return {"concepts": [], "relations": []}
+    
+    def search_concept(self, query: str) -> Dict:
+        """搜索概念"""
+        # 在知识图谱中搜索
+        concepts = self.graph_store.search_concepts(query)
+        
+        if concepts:
+            # 获取第一个匹配概念的详细信息
+            concept_name = concepts[0]['concept']
+            concept_info = self.graph_store.get_concept_info(concept_name)
+            
+            # 获取演进路径
+            evolution_path = self.graph_store.get_evolution_path(concept_name)
+            
+            return {
+                "concept": concept_name,
+                "info": concept_info,
+                "evolution_path": evolution_path,
+                "related": [c['concept'] for c in concepts[1:5]]  # 相关概念
+            }
+        
+        return {"concept": query, "info": None, "related": []}
+    
+    def get_concept_relations(self, concept: str) -> List[Dict]:
+        """获取概念关系"""
+        if not self.graph_store.graph.has_node(concept):
+            return []
+        
+        relations = []
+        
+        # 获取前驱节点（输入）
+        for predecessor in self.graph_store.graph.predecessors(concept):
+            edge_data = self.graph_store.graph[predecessor][concept]
+            relations.append({
+                "source": predecessor,
+                "target": concept,
+                "relation": edge_data.get('relation', 'related_to')
+            })
+        
+        # 获取后继节点（输出）
+        for successor in self.graph_store.graph.successors(concept):
+            edge_data = self.graph_store.graph[concept][successor]
+            relations.append({
+                "source": concept,
+                "target": successor,
+                "relation": edge_data.get('relation', 'related_to')
+            })
+        
+        return relations
+11. 问答交互Agent (agents/qa_interaction_agent.py)
+Python
+from typing import Dict, List
+from tools.llm_client import llm_client
+from tools.vector_store import VectorStore
+class QAInteractionAgent:
+    """问答交互Agent"""
+    
+    def __init__(self):
+        self.llm = llm_client.get_llm(use_local=True)
+        self.vector_store = VectorStore()
+        
+        # 问答提示词模板
+        self.qa_prompt = """
+        你是一个学术论文阅读助手。请根据提供的论文内容回答用户的问题。
+        用户问题: {question}
+        相关论文内容:
+        {context}
+        要求:
+        1. 基于提供的论文内容回答，不要编造信息
+        2. 如果内容不足，请说明需要更多信息
+        3. 引用具体的论文段落作为证据
+        4. 使用清晰的结构化格式回答
+        回答:
+        """
+        
+        # 对比提示词模板
+        self.comparison_prompt = """
+        请对比分析以下论文，重点关注: {aspect}
+        论文信息:
+        {papers_info}
+        请从以下维度进行对比:
+        1. 方法差异
+        2. 实验设置
+        3. 性能对比
+        4. 创新点对比
+        5. 局限性对比
+        使用表格形式呈现对比结果。
+        """
+    
+    def answer_question(self, question: str, paper_context: Dict = None, 
+                       papers_context: List[Dict] = None) -> str:
+        """回答用户问题"""
+        print(f"正在回答问题: {question}")
+        
+        # 构建上下文
+        context = ""
+        
+        if paper_context:
+            context = self._format_paper_context(paper_context)
+        elif papers_context:
+            context = self._format_multiple_papers_context(papers_context)
+        
+        # 尝试向量检索获取更相关的上下文
+        try:
+            # 这里假设有一个默认的集合名称
+            vector_results = self.vector_store.search(
+                collection_name="papers",
+                query=question,
+                top_k=3
+            )
+            
+            if vector_results:
+                vector_context = "\n".join([
+                    f"- {result['content'][:300]}..." 
+                    for result in vector_results
+                ])
+                context += f"\n\n相关段落:\n{vector_context}"
+        except:
+            pass
+        
+        # 生成回答
+        prompt = self.qa_prompt.format(
+            question=question,
+            context=context[:2000]  # 限制上下文长度
+        )
+        
+        try:
+            response = self.llm(prompt)
+            return response
+        except Exception as e:
+            return f"生成回答时出错: {str(e)}"
+    
+    def compare_papers(self, papers_info: List[Dict], aspect: str = "") -> str:
+        """对比多篇论文"""
+        print("正在对比分析论文...")
+        
+        # 格式化论文信息
+        papers_text = ""
+        for i, paper in enumerate(papers_info, 1):
+            papers_text += f"""
+            论文 {i}: {paper.get('title', 'Unknown')}
+            核心创新: {', '.join(paper.get('core_innovations', [])[:3])}
+            方法: {', '.join(paper.get('methods', [])[:3])}
+            局限性: {', '.join(paper.get('limitations', [])[:2])}
+            """
+        
+        # 生成对比分析
+        prompt = self.comparison_prompt.format(
+            aspect=aspect if aspect else "整体对比",
+            papers_info=papers_text
+        )
+        
+        try:
+            response = self.llm(prompt)
+            return response
+        except Exception as e:
+            return f"对比分析时出错: {str(e)}"
+    
+    def explain_concept(self, concept: str, context: Dict) -> str:
+        """解释概念"""
+        explanation_prompt = """
+        请解释以下学术概念，并基于提供的上下文给出详细说明。
+        概念: {concept}
+        相关上下文:
+        {context}
+        请提供:
+        1. 概念定义
+        2. 技术原理
+        3. 应用场景
+        4. 相关概念
+        """
+        
+        prompt = explanation_prompt.format(
+            concept=concept,
+            context=str(context)[:1000] if context else "无相关上下文"
+        )
+        
+        try:
+            response = self.llm(prompt)
+            return response
+        except Exception as e:
+            return f"解释概念时出错: {str(e)}"
+    
+    def _format_paper_context(self, paper: Dict) -> str:
+        """格式化单篇论文上下文"""
+        context = f"""
+        论文标题: {paper.get('title', 'Unknown')}
+        
+        摘要: {paper.get('abstract', '')[:500]}
+        
+        核心创新: {', '.join(paper.get('core_innovations', [])[:5])}
+        
+        方法: {', '.join(paper.get('methods', [])[:5])}
+        
+        实验结果: {paper.get('results', '')[:300]}
+        
+        局限性: {', '.join(paper.get('limitations', [])[:3])}
+        """
+        
+        return context
+    
+    def _format_multiple_papers_context(self, papers: List[Dict]) -> str:
+        """格式化多篇论文上下文"""
+        context_parts = []
+        
+        for i, paper in enumerate(papers, 1):
+            part = f"""
+            论文 {i}: {paper.get('title', 'Unknown')}
+            摘要: {paper.get('abstract', '')[:200]}
+            创新: {', '.join(paper.get('core_innovations', [])[:3])}
+            """
+            context_parts.append(part)
+        
+        return "\n".join(context_parts)
+12. 综述生成Agent (agents/review_generator_agent.py)
+Python
+from typing import Dict, List
+from tools.llm_client import llm_client
+class ReviewGeneratorAgent:
+    """综述生成Agent"""
+    
+    def __init__(self):
+        self.llm = llm_client.get_llm(use_local=True)
+        
+        # 综述生成提示词模板
+        self.review_prompt = """
+        请根据以下论文信息，生成一篇关于{topic}的文献综述。
+        论文信息:
+        {papers_info}
+        综述要求:
+        1. 结构完整，包括引言、方法分类、对比分析、发展趋势、结论
+        2. 客观分析各论文的优缺点
+        3. 使用学术语言，适当引用论文内容
+        4. 字数在1500-2000字左右
+        请生成综述:
+        """
+    
+    def generate_review(self, papers_info: List[Dict], topic: str) -> str:
+        """生成文献综述"""
+        print(f"正在生成关于'{topic}'的文献综述...")
+        
+        # 格式化论文信息
+        papers_text = self._format_papers_for_review(papers_info)
+        
+        # 生成综述
+        prompt = self.review_prompt.format(
+            topic=topic,
+            papers_info=papers_text
+        )
+        
+        try:
+            review = self.llm(prompt)
+            
+            # 增强综述结构
+            enhanced_review = self._enhance_review_structure(review, papers_info)
+            
+            return enhanced_review
+        except Exception as e:
+            return f"生成综述时出错: {str(e)}"
+    
+    def _format_papers_for_review(self, papers: List[Dict]) -> str:
+        """格式化论文信息用于综述生成"""
+        papers_text = ""
+        
+        for i, paper in enumerate(papers, 1):
+            papers_text += f"""
+            论文 {i}: 
+            标题: {paper.get('title', 'Unknown')}
+            摘要: {paper.get('abstract', '')[:300]}
+            创新点: {'; '.join(paper.get('core_innovations', [])[:3])}
+            方法: {'; '.join(paper.get('methods', [])[:3])}
+            实验结果: {paper.get('results', '')[:200]}
+            局限性: {'; '.join(paper.get('limitations', [])[:2])}
+            
+            """
+        
+        return papers_text
+    
+    def _enhance_review_structure(self, review: str, papers_info: List[Dict]) -> str:
+        """增强综述结构"""
+        # 添加标题
+        title = f"# 文献综述：基于{len(papers_info)}篇论文的分析\n\n"
+        
+        # 添加摘要
+        abstract = f"**摘要**：本文对{len(papers_info)}篇相关论文进行了系统性分析，"
+        abstract += "总结了该领域的研究现状、主要方法和发展趋势。\n\n"
+        
+        # 添加目录
+        toc = """
+        ## 目录
+        1. [引言](#引言)
+        2. [研究背景](#研究背景)
+        3. [方法分类](#方法分类)
+        4. [对比分析](#对比分析)
+        5. [发展趋势](#发展趋势)
+        6. [结论](#结论)
+        7. [参考文献](#参考文献)
+        
+        ---
+        
+        """
+        
+        # 添加参考文献
+        references = "\n\n## 参考文献\n"
+        for i, paper in enumerate(papers_info, 1):
+            references += f"[{i}] {paper.get('title', 'Unknown')}. "
+            if paper.get('authors'):
+                references += f"{', '.join(paper['authors'][:3])}. "
+            references += "\n"
+        
+        enhanced_review = title + abstract + toc + review + references
+        
+        return enhanced_review
+    
+    def generate_comparison_table(self, papers_info: List[Dict]) -> str:
+        """生成对比表格"""
+        table = """
+        ## 论文对比分析
+        
+        | 维度 | """ + " | ".join([f"论文{i+1}" for i in range(len(papers_info))]) + """ |
+        |------|""" + "|".join(["------" for _ in range(len(papers_info))]) + """|
+        | 标题 | """ + " | ".join([p.get('title', 'Unknown')[:20] for p in papers_info]) + """ |
+        | 创新点 | """ + " | ".join(['; '.join(p.get('core_innovations', [])[:2]) for p in papers_info]) + """ |
+        | 方法 | """ + " | ".join(['; '.join(p.get('methods', [])[:2]) for p in papers_info]) + """ |
+        | 数据集 | """ + " | ".join(['; '.join(p.get('datasets', [])[:2]) for p in papers_info]) + """ |
+        | 局限性 | """ + " | ".join(['; '.join(p.get('limitations', [])[:2]) for p in papers_info]) + """ |
+        """
+        
+        return table
+13. 主程序 (main.py)
+Python
+import sys
+import os
+from typing import List
+# 添加项目根目录到路径
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from agents.orchestrator_agent import OrchestratorAgent
+from agents.paper_parser_agent import PaperParserAgent
+from agents.information_extractor_agent import InformationExtractorAgent
+from agents.knowledge_graph_agent import KnowledgeGraphAgent
+from agents.qa_interaction_agent import QAInteractionAgent
+from agents.review_generator_agent import ReviewGeneratorAgent
+class AcademicPaperAgent:
+    """学术论文阅读助手主类"""
+    
+    def __init__(self):
+        print("正在初始化学术论文阅读助手...")
+        
+        # 初始化各个Agent
+        self.agents = {
+            'parser': PaperParserAgent(),
+            'extractor': InformationExtractorAgent(),
+            'knowledge_graph': KnowledgeGraphAgent(),
+            'qa': QAInteractionAgent(),
+            'review_generator': ReviewGeneratorAgent()
+        }
+        
+        # 初始化调度Agent
+        self.orchestrator = OrchestratorAgent(self.agents)
+        
+        print("学术论文阅读助手初始化完成")
+    
+    def process_papers(self, paper_paths: List[str], query: str) -> dict:
+        """处理论文并回答查询"""
+        result = self.orchestrator.process_query(
+            user_query=query,
+            paper_paths=paper_paths
+        )
+        return result
+    
+    def parse_single_paper(self, pdf_path: str) -> dict:
+        """解析单篇论文"""
+        paper_data = self.agents['parser'].parse_paper(pdf_path)
+        extracted_info = self.agents['extractor'].extract_information(paper_data)
+        return {
+            "paper_data": paper_data,
+            "extracted_info": extracted_info
+        }
+    
+    def ask_question(self, question: str, paper_path: str = None) -> str:
+        """提问"""
+        if paper_path:
+            # 解析论文
+            result = self.parse_single_paper(paper_path)
+            paper_context = result["extracted_info"]
+            
+            # 回答问题
+            answer = self.agents['qa'].answer_question(
+                question=question,
+                paper_context=paper_context
+            )
+            return answer
+        else:
+            return "请提供论文文件路径"
+# 全局实例
+paper_agent = AcademicPaperAgent()
+if __name__ == "__main__":
+    # 示例用法
+    agent = AcademicPaperAgent()
+    
+    # 示例：解析并提问
+    # paper_path = "./data/papers/sample.pdf"
+    # result = agent.parse_single_paper(paper_path)
+    # print(result["extracted_info"])
+    
+    # 示例：提问
+    # answer = agent.ask_question("这篇论文的核心创新是什么？", paper_path)
+    # print(answer)
+    
+    print("学术论文阅读助手已就绪")
+14. Gradio界面 (gradio_ui.py)
+Python
+import gradio as gr
+import sys
+import os
+from typing import List, Tuple
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from main import paper_agent
+class PaperAssistantUI:
+    """Gradio界面"""
+    
+    def __init__(self):
+        self.agent = paper_agent
+        self.uploaded_files = []
+    
+    def upload_file(self, file) -> str:
+        """上传文件"""
+        if file is None:
+            return "请上传PDF文件"
+        
+        # 保存文件
+        file_path = os.path.join("./data/papers", os.path.basename(file.name))
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        
+        with open(file.name, 'rb') as f:
+            with open(file_path, 'wb') as out:
+                out.write(f.read())
+        
+        self.uploaded_files.append(file_path)
+        return f"已上传文件: {os.path.basename(file_path)}"
+    
+    def ask_question(self, question: str, history: List) -> Tuple[str, List]:
+        """回答问题"""
+        if not question.strip():
+            return "", history
+        
+        if not self.uploaded_files:
+            answer = "请先上传PDF论文文件"
+        else:
+            # 使用最新上传的文件
+            latest_paper = self.uploaded_files[-1]
+            answer = self.agent.ask_question(question, latest_paper)
+        
+        # 更新历史记录
+        history.append([question, answer])
+        return "", history
+    
+    def summarize_paper(self) -> str:
+        """总结论文"""
+        if not self.uploaded_files:
+            return "请先上传PDF论文文件"
+        
+        latest_paper = self.uploaded_files[-1]
+        result = self.agent.parse_single_paper(latest_paper)
+        
+        extracted_info = result["extracted_info"]
+        
+        summary = f"""
+        ## 论文总结
+        
+        **标题**: {extracted_info.get('title', 'Unknown')}
+        
+        **摘要**: {extracted_info.get('abstract', '')[:500]}
+        
+        **核心创新**:
+        - {'- '.join(extracted_info.get('core_innovations', []))}
+        
+        **方法**:
+        - {'- '.join(extracted_info.get('methods', []))}
+        
+        **实验数据集**:
+        - {'- '.join(extracted_info.get('datasets', []))}
+        
+        **主要结果**: {extracted_info.get('results', '')}
+        
+        **局限性**:
+        - {'- '.join(extracted_info.get('limitations', []))}
+        """
+        
+        return summary
+    
+    def compare_papers(self) -> str:
+        """对比多篇论文"""
+        if len(self.uploaded_files) < 2:
+            return "请至少上传2篇PDF论文文件进行对比"
+        
+        papers_info = []
+        for paper_path in self.uploaded_files:
+            result = self.agent.parse_single_paper(paper_path)
+            papers_info.append(result["extracted_info"])
+        
+        # 生成对比分析
+        comparison = self.agent.agents['qa'].compare_papers(
+            papers_info=papers_info,
+            aspect="方法和性能对比"
+        )
+        
+        return comparison
+    
+    def create_interface(self) -> gr.Interface:
+        """创建Gradio界面"""
+        
+        with gr.Blocks(title="学术论文阅读助手") as demo:
+            gr.Markdown("# 📚 学术论文阅读助手")
+            gr.Markdown("上传PDF论文，使用AI助手帮助您理解和分析论文")
+            
+            with gr.Row():
+                with gr.Column(scale=1):
+                    # 文件上传区域
+                    gr.Markdown("### 📁 上传论文")
+                    file_input = gr.File(
+                        label="上传PDF文件",
+                        file_types=[".pdf"]
+                    )
+                    upload_status = gr.Textbox(
+                        label="上传状态",
+                        interactive=False
+                    )
+                    
+                    # 操作按钮
+                    summarize_btn = gr.Button("📄 总结论文", variant="primary")
+                    compare_btn = gr.Button("⚖️ 对比分析", variant="secondary")
+                
+                with gr.Column(scale=2):
+                    # 问答区域
+                    gr.Markdown("### 💬 问答交互")
+                    chatbot = gr.Chatbot(
+                        label="对话历史",
+                        height=400
+                    )
+                    
+                    with gr.Row():
+                        question_input = gr.Textbox(
+                            label="输入问题",
+                            placeholder="例如：这篇论文的核心创新是什么？",
+                            scale=4
+                        )
+                        ask_btn = gr.Button("提问", scale=1)
+            
+            # 输出区域
+            with gr.Row():
+                output_text = gr.Markdown(label="输出结果")
+            
+            # 事件绑定
+            file_input.change(
+                fn=self.upload_file,
+                inputs=[file_input],
+                outputs=[upload_status]
+            )
+            
+            ask_btn.click(
+                fn=self.ask_question,
+                inputs=[question_input, chatbot],
+                outputs=[question_input, chatbot]
+            )
+            
+            question_input.submit(
+                fn=self.ask_question,
+                inputs=[question_input, chatbot],
+                outputs=[question_input, chatbot]
+            )
+            
+            summarize_btn.click(
+                fn=self.summarize_paper,
+                inputs=[],
+                outputs=[output_text]
+            )
+            
+            compare_btn.click(
+                fn=self.compare_papers,
+                inputs=[],
+                outputs=[output_text]
+            )
+        
+        return demo
+if __name__ == "__main__":
+    ui = PaperAssistantUI()
+    demo = ui.create_interface()
+    demo.launch(server_name="0.0.0.0", server_port=7860)
